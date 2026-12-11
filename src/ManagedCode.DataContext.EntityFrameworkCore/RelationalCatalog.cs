@@ -1,5 +1,7 @@
 using Microsoft.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore.Infrastructure;
 using Microsoft.EntityFrameworkCore.Metadata;
+using Microsoft.EntityFrameworkCore.Storage;
 
 namespace ManagedCode.DataContext.EntityFrameworkCore;
 
@@ -17,8 +19,39 @@ internal sealed class RelationalCatalog
                 ?? throw new InvalidOperationException($"Object '{item.Schema}.{item.Name}' is missing from the EF Core model.");
 
             var columns = item.Columns.ToDictionary(name => name, name =>
-                store.FindColumn(name) ?? throw new InvalidOperationException($"Column '{name}' is missing from '{store.Name}'."), StringComparer.Ordinal);
-            _objects.Add((item.Name, item.Schema), new CatalogObject(store, columns));
+            {
+                var column = store.FindColumn(name)
+                    ?? throw new InvalidOperationException($"Column '{name}' is missing from '{store.Name}'.");
+                return new CatalogColumn(new SqlColumn(column.Name, column.StoreType, column.IsNullable), column.StoreTypeMapping);
+            }, StringComparer.Ordinal);
+            var (primaryKey, foreignKeys) = DescribeKeys(store);
+            _objects.Add((item.Name, item.Schema), new CatalogObject(store.Name, store.Schema, store is IView, columns, primaryKey, foreignKeys));
+        }
+    }
+
+    public RelationalCatalog(DbContext db, RelationalSchema database, IReadOnlyList<SqlObjectAccess> access)
+    {
+        var liveObjects = database.Objects.ToDictionary(item => (item.Name, item.Schema));
+        var mappings = db.GetService<IRelationalTypeMappingSource>();
+        foreach (var item in access)
+        {
+            if (!liveObjects.TryGetValue((item.Name, item.Schema), out var store))
+            {
+                throw new InvalidOperationException($"Object '{item.Schema}.{item.Name}' is missing or inaccessible in the connected database.");
+            }
+
+            var liveColumns = store.Columns.ToDictionary(column => column.Name, StringComparer.Ordinal);
+            var columns = item.Columns.ToDictionary(name => name, name =>
+            {
+                if (!liveColumns.TryGetValue(name, out var column))
+                {
+                    throw new InvalidOperationException($"Column '{name}' is missing or inaccessible in '{store.Name}'.");
+                }
+
+                var mapping = string.IsNullOrEmpty(column.StoreType) ? null : mappings.FindMapping(column.StoreType);
+                return new CatalogColumn(column, mapping);
+            }, StringComparer.Ordinal);
+            _objects.Add((item.Name, item.Schema), new CatalogObject(store.Name, store.Schema, store.IsView, columns, store.PrimaryKey, store.ForeignKeys));
         }
     }
 
@@ -29,48 +62,40 @@ internal sealed class RelationalCatalog
 
     public RelationalSchema Describe(string provider) => new(provider, _objects.Values.Select(DescribeObject).ToArray());
 
-    private SqlObject DescribeObject(CatalogObject item)
-    {
-        var columns = item.Columns.Values.Select(column => new SqlColumn(column.Name, column.StoreType, column.IsNullable)).ToArray();
-        return new SqlObject(item.Store.Name, item.Store.Schema, item.Store is IView, columns,
-            DescribePrimaryKey(item), DescribeForeignKeys(item).ToArray());
-    }
+    private SqlObject DescribeObject(CatalogObject item) => new(
+        item.Name,
+        item.Schema,
+        item.IsView,
+        item.Columns.Values.Select(column => column.Info).ToArray(),
+        item.PrimaryKey.All(item.Columns.ContainsKey) ? item.PrimaryKey : [],
+        item.ForeignKeys.Where(key => _objects.TryGetValue((key.PrincipalTable, key.PrincipalSchema), out var target)
+            && key.Columns.All(item.Columns.ContainsKey)
+            && key.PrincipalColumns.All(target.Columns.ContainsKey)).ToArray());
 
-    private static IReadOnlyList<string> DescribePrimaryKey(CatalogObject item)
+    private static (IReadOnlyList<string> PrimaryKey, IReadOnlyList<SqlForeignKey> ForeignKeys) DescribeKeys(ITableBase store)
     {
-        var columns = (item.Store as ITable)?.PrimaryKey?.Columns;
-        return columns is not null && columns.All(column => item.Columns.ContainsKey(column.Name))
-            ? columns.Select(column => column.Name).ToArray()
-            : [];
-    }
-
-    private IEnumerable<SqlForeignKey> DescribeForeignKeys(CatalogObject item)
-    {
-        if (item.Store is not ITable table)
+        if (store is not ITable table)
         {
-            yield break;
+            return ([], []);
         }
 
-        foreach (var constraint in table.ForeignKeyConstraints)
-        {
-            var principal = constraint.PrincipalTable;
-            if (!_objects.TryGetValue((principal.Name, principal.Schema), out var target) ||
-                !constraint.Columns.All(column => item.Columns.ContainsKey(column.Name)) ||
-                !constraint.PrincipalColumns.All(column => target.Columns.ContainsKey(column.Name)))
-            {
-                continue;
-            }
-
-            yield return new SqlForeignKey(constraint.Columns.Select(column => column.Name).ToArray(),
-                principal.Name, principal.Schema, constraint.PrincipalColumns.Select(column => column.Name).ToArray());
-        }
+        var primary = table.PrimaryKey?.Columns.Select(column => column.Name).ToArray() ?? [];
+        var foreign = table.ForeignKeyConstraints.Select(constraint => new SqlForeignKey(
+            constraint.Columns.Select(column => column.Name).ToArray(),
+            constraint.PrincipalTable.Name, constraint.PrincipalTable.Schema,
+            constraint.PrincipalColumns.Select(column => column.Name).ToArray())).ToArray();
+        return (primary, foreign);
     }
 }
 
-internal sealed record CatalogObject(ITableBase Store, IReadOnlyDictionary<string, IColumnBase> Columns)
+internal sealed record CatalogObject(
+    string Name, string? Schema, bool IsView, IReadOnlyDictionary<string, CatalogColumn> Columns,
+    IReadOnlyList<string> PrimaryKey, IReadOnlyList<SqlForeignKey> ForeignKeys)
 {
-    public IColumnBase RequireColumn(string name) =>
+    public CatalogColumn RequireColumn(string name) =>
         !string.IsNullOrEmpty(name) && Columns.TryGetValue(name, out var column)
             ? column
             : throw new ArgumentException("A requested column is outside the configured context.", nameof(name));
 }
+
+internal sealed record CatalogColumn(SqlColumn Info, RelationalTypeMapping? ParameterMapping);

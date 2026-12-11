@@ -11,7 +11,7 @@ internal static class SqlReadCommand
     private const int MaxFilters = 32;
     private static readonly JsonSerializerOptions ParameterJson = new() { Converters = { new JsonStringEnumConverter() } };
 
-    public static void Configure(DbCommand command, ISqlGenerationHelper sql, string provider, CatalogObject source, SqlRead read, int rowLimit)
+    public static bool Configure(DbCommand command, ISqlGenerationHelper sql, string provider, CatalogObject source, SqlRead read, DataLimits limits)
     {
         ArgumentNullException.ThrowIfNull(read.Columns);
         ArgumentOutOfRangeException.ThrowIfLessThan(read.Columns.Count, 1);
@@ -19,18 +19,27 @@ internal static class SqlReadCommand
         ArgumentOutOfRangeException.ThrowIfGreaterThan(read.Filters?.Count ?? 0, MaxFilters);
         ArgumentOutOfRangeException.ThrowIfGreaterThan(read.OrderBy?.Count ?? 0, MaxColumns);
 
-        var columns = string.Join(", ", read.Columns.Select(name => sql.DelimitIdentifier(source.RequireColumn(name).Name)));
-        var table = sql.DelimitIdentifier(source.Store.Name, source.Store.Schema);
+        var identifiers = read.Columns.Select(name => sql.DelimitIdentifier(source.RequireColumn(name).Info.Name)).ToArray();
+        var columns = string.Join(", ", identifiers);
+        var hasOversizeFlag = provider == DatabaseCatalogQueries.Sqlite;
+        if (hasOversizeFlag)
+        {
+            var sizeLimit = AddInteger(command, sql, "rowBytes", limits.MaxRowBytes * 2);
+            var oversize = identifiers.Select(name => $"(typeof({name}) IN ('text', 'blob') AND length(CAST({name} AS BLOB)) > {sizeLimit})");
+            columns = $"CASE WHEN {string.Join(" OR ", oversize)} THEN 1 ELSE 0 END, {columns}";
+        }
+        var table = sql.DelimitIdentifier(source.Name, source.Schema);
         var where = BuildWhere(command, sql, source, read.Filters);
         var order = BuildOrder(sql, source, read.OrderBy);
-        var limit = AddLimit(command, sql, rowLimit + 1);
+        var limit = AddInteger(command, sql, "rowLimit", limits.MaxRows + 1);
         command.CommandText = provider switch
         {
-            "Microsoft.EntityFrameworkCore.SqlServer" => $"SELECT TOP ({limit}) {columns} FROM {table}{where}{order}",
-            "Microsoft.EntityFrameworkCore.Sqlite" or "Npgsql.EntityFrameworkCore.PostgreSQL" =>
+            DatabaseCatalogQueries.SqlServer => $"SELECT TOP ({limit}) {columns} FROM {table}{where}{order}",
+            DatabaseCatalogQueries.Sqlite or DatabaseCatalogQueries.PostgreSql =>
                 $"SELECT {columns} FROM {table}{where}{order} LIMIT {limit}",
             _ => throw new NotSupportedException("The configured EF Core database provider does not have a supported query dialect.")
         };
+        return hasOversizeFlag;
     }
 
     private static string BuildWhere(DbCommand command, ISqlGenerationHelper sql, CatalogObject source, IReadOnlyList<SqlFilter>? filters)
@@ -48,7 +57,7 @@ internal static class SqlReadCommand
     {
         ArgumentNullException.ThrowIfNull(filter);
         var column = source.RequireColumn(filter.Column);
-        var identifier = sql.DelimitIdentifier(column.Name);
+        var identifier = sql.DelimitIdentifier(column.Info.Name);
         if (filter.Value.ValueKind == JsonValueKind.Null)
         {
             return filter.Comparison switch
@@ -69,10 +78,11 @@ internal static class SqlReadCommand
             SqlComparison.LessThanOrEqual => "<=",
             _ => throw new ArgumentException("Unsupported filter comparison.", nameof(filter))
         };
-        var mapping = column.StoreTypeMapping;
+        var mapping = column.ParameterMapping
+            ?? throw new ArgumentException($"The database type '{column.Info.StoreType}' cannot be used as a filter.", nameof(filter));
         var value = filter.Value.Deserialize(mapping.ClrType, ParameterJson);
         var name = $"filter{index}";
-        command.Parameters.Add(mapping.CreateParameter(command, sql.GenerateParameterName(name), value, column.IsNullable));
+        command.Parameters.Add(mapping.CreateParameter(command, sql.GenerateParameterName(name), value, column.Info.Nullable));
         return $"{identifier} {op} {sql.GenerateParameterNamePlaceholder(name)}";
     }
 
@@ -86,17 +96,16 @@ internal static class SqlReadCommand
         return " ORDER BY " + string.Join(", ", order.Select(item =>
         {
             ArgumentNullException.ThrowIfNull(item);
-            var name = sql.DelimitIdentifier(source.RequireColumn(item.Column).Name);
+            var name = sql.DelimitIdentifier(source.RequireColumn(item.Column).Info.Name);
             return item.Descending ? $"{name} DESC" : name;
         }));
     }
 
-    private static string AddLimit(DbCommand command, ISqlGenerationHelper sql, int rowLimit)
+    private static string AddInteger(DbCommand command, ISqlGenerationHelper sql, string name, int value)
     {
-        const string name = "rowLimit";
         var parameter = command.CreateParameter();
         parameter.ParameterName = sql.GenerateParameterName(name);
-        parameter.Value = rowLimit;
+        parameter.Value = value;
         command.Parameters.Add(parameter);
         return sql.GenerateParameterNamePlaceholder(name);
     }

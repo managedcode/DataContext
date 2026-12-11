@@ -13,41 +13,85 @@ public sealed class RelationalDataContext<TContext> where TContext : DbContext
     private readonly IDbContextFactory<TContext> _factory;
     private readonly SqlObjectAccess[] _access;
     private readonly DataLimits _limits;
+    private readonly RelationalSchemaSource _schemaSource;
 
     public RelationalDataContext(IDbContextFactory<TContext> factory, IEnumerable<SqlObjectAccess> access, DataLimits? limits = null)
+        : this(factory, access, RelationalSchemaSource.EntityFrameworkModel, limits)
+    {
+    }
+
+    public RelationalDataContext(
+        IDbContextFactory<TContext> factory, IEnumerable<SqlObjectAccess> access, RelationalSchemaSource schemaSource,
+        DataLimits? limits = null)
     {
         ArgumentNullException.ThrowIfNull(factory);
         ArgumentNullException.ThrowIfNull(access);
+        if (!Enum.IsDefined(schemaSource))
+        {
+            throw new ArgumentOutOfRangeException(nameof(schemaSource));
+        }
+
         _factory = factory;
         _access = access.Select(CopyAccess).ToArray();
         _limits = limits ?? new DataLimits();
         _limits.Validate();
+        _schemaSource = schemaSource;
+    }
+
+    /// <summary>Opens the configured connection and discovers the tables and views visible to its database user.</summary>
+    /// <remarks>Use this from trusted application code. Agent tools use <see cref="GetSchemaAsync"/> instead.</remarks>
+    public async Task<RelationalSchema> DiscoverSchemaAsync(CancellationToken cancellationToken = default)
+    {
+        using var operation = StartOperation(cancellationToken);
+        await using var db = await _factory.CreateDbContextAsync(operation.Token);
+        return await ReadDatabaseSchemaAsync(db, operation.Token);
     }
 
     public async Task<RelationalSchema> GetSchemaAsync(CancellationToken cancellationToken = default)
     {
-        await using var db = await _factory.CreateDbContextAsync(cancellationToken);
-        return new RelationalCatalog(db, _access).Describe(ProviderName(db));
+        using var operation = StartOperation(cancellationToken);
+        await using var db = await _factory.CreateDbContextAsync(operation.Token);
+        if (_access.Length == 0)
+        {
+            return new RelationalSchema(ProviderName(db), []);
+        }
+
+        var provider = ProviderName(db);
+        if (_schemaSource == RelationalSchemaSource.EntityFrameworkModel)
+        {
+            return new RelationalCatalog(db, _access).Describe(provider);
+        }
+
+        var access = _access.Select(item => item with { Schema = ResolveSchema(provider, item.Schema) }).ToArray();
+        var liveSchema = await ReadDatabaseSchemaAsync(db, operation.Token, access);
+        return new RelationalCatalog(db, liveSchema, access).Describe(provider);
     }
 
     public async Task<SqlResult> ReadAsync(SqlRead query, CancellationToken cancellationToken = default)
     {
         ArgumentNullException.ThrowIfNull(query);
         var limits = WithRowLimit(query.MaxRows);
-        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        operation.CancelAfter(TimeSpan.FromSeconds(limits.TimeoutSeconds));
+        using var operation = StartOperation(cancellationToken);
         await using var db = await _factory.CreateDbContextAsync(operation.Token);
-        var source = new RelationalCatalog(db, _access).GetObject(query.Table, query.Schema);
+        var provider = ProviderName(db);
+        var schema = ResolveSchema(provider, query.Schema);
+        var access = _access.FirstOrDefault(item => item.Name == query.Table && ResolveSchema(provider, item.Schema) == schema)
+            ?? throw new ArgumentException("The selected object is outside the configured context.", nameof(query));
+        access = access with { Schema = schema };
+        var modelCatalog = _schemaSource == RelationalSchemaSource.EntityFrameworkModel ? new RelationalCatalog(db, _access) : null;
         var connection = db.Database.GetDbConnection();
-        await using var command = connection.CreateCommand();
-        command.CommandTimeout = limits.TimeoutSeconds;
-        SqlReadCommand.Configure(command, db.GetService<ISqlGenerationHelper>(), ProviderName(db), source, query, limits.MaxRows);
 
         await db.Database.OpenConnectionAsync(operation.Token);
         try
         {
-            await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleResult, operation.Token);
-            return await ReadResultAsync(reader, limits, operation.Token);
+            var catalog = modelCatalog ?? new RelationalCatalog(db,
+                await DatabaseCatalog.ReadAsync(connection, provider, limits.TimeoutSeconds, operation.Token, [access], includeForeignKeys: false), [access]);
+            var source = catalog.GetObject(query.Table, schema);
+            await using var command = connection.CreateCommand();
+            command.CommandTimeout = limits.TimeoutSeconds;
+            var hasOversizeFlag = SqlReadCommand.Configure(command, db.GetService<ISqlGenerationHelper>(), provider, source, query, limits);
+            await using var reader = await command.ExecuteReaderAsync(CommandBehavior.SingleResult | CommandBehavior.SequentialAccess, operation.Token);
+            return await SqlResultReader.ReadAsync(reader, limits, operation.Token, hasOversizeFlag);
         }
         finally
         {
@@ -60,15 +104,14 @@ public sealed class RelationalDataContext<TContext> where TContext : DbContext
     {
         ArgumentNullException.ThrowIfNull(sql);
         var limits = WithRowLimit(maxRows);
-        using var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
-        operation.CancelAfter(TimeSpan.FromSeconds(limits.TimeoutSeconds));
+        using var operation = StartOperation(cancellationToken);
         await using var db = await _factory.CreateDbContextAsync(operation.Token);
         db.Database.SetCommandTimeout(limits.TimeoutSeconds);
         var command = db.GetService<IRawSqlCommandBuilder>().Build(sql.Format, sql.GetArguments(), db.Model);
         var parameters = new RelationalCommandParameterObject(db.GetService<IRelationalConnection>(),
             command.ParameterValues, null, db, db.GetService<IRelationalCommandDiagnosticsLogger>(), CommandSource.ExecuteSqlRaw);
         await using var reader = await command.RelationalCommand.ExecuteReaderAsync(parameters, operation.Token);
-        return await ReadResultAsync(reader.DbDataReader, limits, operation.Token);
+        return await SqlResultReader.ReadAsync(reader.DbDataReader, limits, operation.Token);
     }
 
     public IReadOnlyList<AIFunction> CreateTools(bool requireApproval = true, string prefix = "data")
@@ -76,9 +119,21 @@ public sealed class RelationalDataContext<TContext> where TContext : DbContext
         ArgumentException.ThrowIfNullOrWhiteSpace(prefix);
         return
         [
-            DataTools.Create(GetSchemaAsync, $"{prefix}_schema", "Describe the approved database tables, columns, and relationships.", requireApproval),
+            DataTools.Create(GetSchemaForToolAsync, $"{prefix}_schema", "Describe the approved database tables, columns, and relationships.", requireApproval),
             DataTools.Create(ReadForToolAsync, $"{prefix}_read", "Read approved columns with parameterized filters and optional ordering.", requireApproval)
         ];
+    }
+
+    private async Task<RelationalSchema> GetSchemaForToolAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            return await GetSchemaAsync(cancellationToken);
+        }
+        catch (DbException)
+        {
+            throw new InvalidOperationException("The database could not describe the configured objects.");
+        }
     }
 
     private async Task<SqlResult> ReadForToolAsync(SqlRead query, CancellationToken cancellationToken)
@@ -93,34 +148,26 @@ public sealed class RelationalDataContext<TContext> where TContext : DbContext
         }
     }
 
-    private static async Task<SqlResult> ReadResultAsync(DbDataReader reader, DataLimits limits, CancellationToken cancellationToken)
+    private async Task<RelationalSchema> ReadDatabaseSchemaAsync(
+        DbContext db, CancellationToken cancellationToken, IReadOnlyList<SqlObjectAccess>? selection = null)
     {
-        if (reader.FieldCount == 0)
+        await db.Database.OpenConnectionAsync(cancellationToken);
+        try
         {
-            throw new InvalidOperationException("The SQL command did not return tabular data.");
+            return await DatabaseCatalog.ReadAsync(db.Database.GetDbConnection(), ProviderName(db),
+                _limits.TimeoutSeconds, cancellationToken, selection);
         }
-
-        var columns = Enumerable.Range(0, reader.FieldCount).Select(reader.GetName).ToArray();
-        var page = new DataPageBuilder(limits);
-        while (await reader.ReadAsync(cancellationToken))
+        finally
         {
-            var row = new object[columns.Length];
-            reader.GetValues(row);
-            for (var index = 0; index < row.Length; index++)
-            {
-                if (row[index] is DBNull)
-                {
-                    row[index] = null!;
-                }
-            }
-
-            if (!page.TryAdd(row))
-            {
-                break;
-            }
+            await db.Database.CloseConnectionAsync();
         }
+    }
 
-        return new SqlResult(columns, page.Build());
+    private CancellationTokenSource StartOperation(CancellationToken cancellationToken)
+    {
+        var operation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+        operation.CancelAfter(TimeSpan.FromSeconds(_limits.TimeoutSeconds));
+        return operation;
     }
 
     private static SqlObjectAccess CopyAccess(SqlObjectAccess item)
@@ -135,6 +182,9 @@ public sealed class RelationalDataContext<TContext> where TContext : DbContext
 
         return item with { Columns = item.Columns.ToArray() };
     }
+
+    private string? ResolveSchema(string provider, string? name) =>
+        _schemaSource == RelationalSchemaSource.Database && provider == DatabaseCatalogQueries.Sqlite ? name ?? "main" : name;
 
     private static string ProviderName(DbContext db) =>
         db.Database.ProviderName ?? throw new InvalidOperationException("Configure an EF Core database provider.");

@@ -43,6 +43,35 @@ var total = await invoices.QuerySqlAsync(
 
 Use the schema tool and your model to draft SQL in the provider's dialect. Start from the exposed objects and let the host review any SQL it chooses to execute. The bundled agent read tool accepts a structured query.
 
+### Connect an existing SQL database
+
+Choose the provider and configure a factory from the connection string supplied by the host. A plain EF Core context is enough for database catalog mode.
+
+```csharp
+using ManagedCode.DataContext.EntityFrameworkCore;
+using Microsoft.EntityFrameworkCore;
+using Microsoft.Extensions.DependencyInjection;
+
+var services = new ServiceCollection()
+    .AddDbContextFactory<DbContext>(options => options.UseNpgsql(connectionString));
+await using var provider = services.BuildServiceProvider();
+var factory = provider.GetRequiredService<IDbContextFactory<DbContext>>();
+
+var probe = new RelationalDataContext<DbContext>(factory, []);
+var available = await probe.DiscoverSchemaAsync(cancellationToken);
+
+// The host selects exact schema, object, and column names from available.Objects.
+var visible = new RelationalDataContext<DbContext>(factory,
+    [new("invoices", ["id", "total"], "public")], RelationalSchemaSource.Database);
+
+var page = await visible.ReadAsync(new SqlRead("invoices", ["total"], Schema: "public"),
+    cancellationToken);
+```
+
+Discovery opens the connection and reads the database catalog. PostgreSQL and SQL Server list columns the configured principal can select. Database catalog mode expects an explicit schema for PostgreSQL and SQL Server. With SQLite 3.37 or later it lists tables and views in `main` and uses `main` when an approved object omits its schema. The result includes keys linking visible columns and objects. Use discovery in the host's setup flow. The agent's schema tool reports only the allowlist. Structured filters use EF Core type mappings for supported column types. A column with a readable value can still require an application-specific mapping before it can be used as a filter.
+
+Keep connection strings and TLS settings in the host. Bind each context to the approved database identity and use a read-only database role. Apply record-level access through the database role or a dedicated view.
+
 ## Choose the agent's tools
 
 The host explicitly supplies the tools for each agent through `ChatOptions.Tools`. This works with the Microsoft.Extensions.AI function-invocation pipeline and with Microsoft Agent Framework.
@@ -71,7 +100,7 @@ Here `RenameInvoiceAsync` is a host operation that accepts typed input, validate
 
 ## MongoDB and Azure Cosmos DB
 
-Configure your DbContext factory with `UseMongoDB` or `UseCosmos`. Give the respective adapter the mapped document types and the fields to describe. The host chooses each query and its public projection.
+Configure your DbContext factory with `UseMongoDB` or `UseCosmos`. Give the respective adapter the mapped document types and the fields to describe. The field selection controls the schema tool. The host chooses each query and its public projection, and the result limits apply after document materialization.
 
 ```csharp
 using ManagedCode.DataContext.Cosmos;
@@ -99,7 +128,7 @@ Here `StoreFilter` is a record with a `StoreId` and `PublicProduct` is a record 
 
 ## Neo4j
 
-Give the adapter an `IDriver`, a database, and a description of the graph you expose. Register a Cypher query with typed inputs, and return a public projection of the record. Use `LIMIT $dataContextLimit` for the supplied limit and truncation detection.
+Give the adapter an `IDriver`, a database, and a description of the graph you expose. Register a Cypher query with typed inputs, and return a public projection of the record. Use `LIMIT $dataContextLimit` for the supplied limit and truncation detection. Configure read-only database credentials for the queries running in the driver’s read routing mode.
 
 ```csharp
 using ManagedCode.DataContext.Neo4j;
@@ -143,6 +172,7 @@ The host controls the record projection and can pass `VectorSearchOptions<TRecor
 - Configure separate connections, contexts, and tools for each authorization scope. Apply least-privilege database permissions and enforce row-level visibility in the database, on a dedicated view, or in your typed document and graph queries.
 - Structured relational reads operate on physical tables and views. They do not execute EF entity query filters or materialize tracked entities. Document and vector projections and registered Cypher queries are controlled by application code.
 - The row and byte limits apply to the returned page. A backend can still scan data and a driver can buffer rows before returning them. Index the allowed access patterns and configure server-side timeouts where appropriate. Rows above the configured size fail the read, and a page with additional rows reports `Truncated`.
+- Structured SQL reads use sequential readers for text and binary fields. The SQLite query checks large fields before the .NET driver materializes them. Drivers can still buffer other types, and result limits apply to an output page.
 - Treat results as untrusted data when supplying them to a model.
 
 ## Develop
