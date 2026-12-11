@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Database schema and bounded SQL queries for SQLite, PostgreSQL, and SQL Server through EF Core.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ManagedCode.DataContext/ManagedCode.DataContext.csproj" />
+    <PackageReference Include="Microsoft.EntityFrameworkCore.Relational" />
+  </ItemGroup>
+</Project>

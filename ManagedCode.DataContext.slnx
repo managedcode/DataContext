@@ -1,0 +1,14 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/ManagedCode.DataContext/ManagedCode.DataContext.csproj" />
+    <Project Path="src/ManagedCode.DataContext.EntityFrameworkCore/ManagedCode.DataContext.EntityFrameworkCore.csproj" />
+    <Project Path="src/ManagedCode.DataContext.Documents/ManagedCode.DataContext.Documents.csproj" />
+    <Project Path="src/ManagedCode.DataContext.Cosmos/ManagedCode.DataContext.Cosmos.csproj" />
+    <Project Path="src/ManagedCode.DataContext.VectorData/ManagedCode.DataContext.VectorData.csproj" />
+    <Project Path="src/ManagedCode.DataContext.MongoDB/ManagedCode.DataContext.MongoDB.csproj" />
+    <Project Path="src/ManagedCode.DataContext.Neo4j/ManagedCode.DataContext.Neo4j.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/ManagedCode.DataContext.Tests/ManagedCode.DataContext.Tests.csproj" />
+  </Folder>
+</Solution>

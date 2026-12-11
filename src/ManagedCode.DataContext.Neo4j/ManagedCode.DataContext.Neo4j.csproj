@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Graph context and bounded parameterized Cypher queries with the official Neo4j driver.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ManagedCode.DataContext/ManagedCode.DataContext.csproj" />
+    <PackageReference Include="Neo4j.Driver" />
+  </ItemGroup>
+</Project>

@@ -1,0 +1,9 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <Description>Bounded, typed MongoDB query tools backed by the MongoDB EF Core provider.</Description>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="../ManagedCode.DataContext.Documents/ManagedCode.DataContext.Documents.csproj" />
+    <PackageReference Include="MongoDB.EntityFrameworkCore" />
+  </ItemGroup>
+</Project>
